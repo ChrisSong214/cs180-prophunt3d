@@ -1,0 +1,28 @@
+{
+  "coordinate_frame": "nerfstudio_z_up_meters",
+  "floor_z": 0.0,
+  "static_room": "static_room.ply",
+  "props": [
+    {
+      "id": "prop_01",
+      "ply_path": "props/prop_01.ply",
+      "collider_path": "colliders/prop_01_hull.obj",
+      "bbox_min": [
+        -0.15,
+        -0.15,
+        0.0
+      ],
+      "bbox_max": [
+        0.15,
+        0.15,
+        0.15
+      ],
+      "center": [
+        0.0,
+        0.0,
+        0.075
+      ],
+      "num_points": 500
+    }
+  ]
+}
