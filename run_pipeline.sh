@@ -14,7 +14,13 @@ export TORCH_HOME="${TORCH_HOME:-/mnt/scratch/user/chrsong/.cache/torch}"
 export HF_HOME="${HF_HOME:-/mnt/scratch/user/chrsong/.cache/huggingface}"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
+<<<<<<< Updated upstream
 export TCNN_CUDA_ARCHITECTURES="120"
+=======
+export QT_QPA_PLATFORM=offscreen
+export TCNN_CUDA_ARCHITECTURES="120"
+export TORCH_CUDA_ARCH_LIST="12.0"
+>>>>>>> Stashed changes
 
 # --- Preflight checks ---
 if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
@@ -22,11 +28,14 @@ if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; t
   exit 1
 fi
 
+<<<<<<< Updated upstream
 if [[ ! -f "${VIDEO_PATH}" ]]; then
   echo "ERROR: Video not found at ${VIDEO_PATH}" >&2
   exit 1
 fi
 
+=======
+>>>>>>> Stashed changes
 # Pipe-free helper to find the newest file matching a glob (safe under pipefail)
 latest_file() {
   local newest=""
@@ -47,6 +56,13 @@ latest_file() {
 if [[ -f "${DATA_DIR}/transforms.json" ]]; then
   echo "[1/5] Found existing ${DATA_DIR}/transforms.json, skipping ns-process-data."
 else
+<<<<<<< Updated upstream
+=======
+  if [[ ! -f "${VIDEO_PATH}" ]]; then
+    echo "ERROR: Video not found at ${VIDEO_PATH}" >&2
+    exit 1
+  fi
+>>>>>>> Stashed changes
   echo "[1/5] Processing video with COLMAP..."
   ns-process-data video \
     --data "${VIDEO_PATH}" \
