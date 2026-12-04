@@ -7,9 +7,9 @@ import open3d as o3d
 import torch
 import trimesh
 from plyfile import PlyData, PlyElement
+from scipy.spatial import cKDTree
 from nerfstudio.utils.eval_utils import eval_setup
 
-# Prefer GPU HDBSCAN (cuml) if installed; fall back to CPU sklearn HDBSCAN
 try:
     from cuml.cluster.hdbscan import HDBSCAN
     USING_CUML = True
@@ -23,9 +23,19 @@ def save_gaussian_ply(path: Path, means, scales, quats, opacities, f_dc, f_rest)
     n = means.shape[0]
     normals = np.zeros((n, 3), dtype=np.float32)
 
-    # Flatten spherical harmonics
-    f_dc_flat = f_dc.reshape(n, -1)
-    f_rest_flat = f_rest.reshape(n, -1) if f_rest is not None else np.zeros((n, 0), dtype=np.float32)
+    # Normalize quaternions to unit length
+    quat_norms = np.linalg.norm(quats, axis=1, keepdims=True)
+    quats = quats / np.clip(quat_norms, 1e-8, None)
+
+    # Standard 3DGS .ply expects f_dc as (N, 3) and f_rest as channel-contiguous (N, 3, K)
+    f_dc_flat = f_dc.reshape(n, -1).astype(np.float32)
+    if f_rest is not None and f_rest.size > 0:
+        if f_rest.ndim == 3 and f_rest.shape[2] == 3:
+            f_rest_flat = f_rest.transpose(0, 2, 1).reshape(n, -1).astype(np.float32)
+        else:
+            f_rest_flat = f_rest.reshape(n, -1).astype(np.float32)
+    else:
+        f_rest_flat = np.zeros((n, 0), dtype=np.float32)
 
     dtype_list = [
         ("x", "f4"), ("y", "f4"), ("z", "f4"),
@@ -38,11 +48,22 @@ def save_gaussian_ply(path: Path, means, scales, quats, opacities, f_dc, f_rest)
     dtype_list += [(f"rot_{i}", "f4") for i in range(quats.shape[1])]
 
     elements = np.empty(n, dtype=dtype_list)
-    attrs = np.concatenate(
-        [means, normals, f_dc_flat, f_rest_flat, opacities.reshape(n, 1), scales, quats],
-        axis=1,
-    )
-    elements[:] = list(map(tuple, attrs))
+    elements["x"] = means[:, 0]
+    elements["y"] = means[:, 1]
+    elements["z"] = means[:, 2]
+    elements["nx"] = normals[:, 0]
+    elements["ny"] = normals[:, 1]
+    elements["nz"] = normals[:, 2]
+    for i in range(f_dc_flat.shape[1]):
+        elements[f"f_dc_{i}"] = f_dc_flat[:, i]
+    for i in range(f_rest_flat.shape[1]):
+        elements[f"f_rest_{i}"] = f_rest_flat[:, i]
+    elements["opacity"] = opacities.reshape(-1)
+    for i in range(scales.shape[1]):
+        elements[f"scale_{i}"] = scales[:, i]
+    for i in range(quats.shape[1]):
+        elements[f"rot_{i}"] = quats[:, i]
+
     PlyData([PlyElement.describe(elements, "vertex")]).write(str(path))
 
 
@@ -56,10 +77,20 @@ def build_convex_collider(points: np.ndarray, out_path: Path) -> dict:
     if len(clean_pts) < 10:
         clean_pts = points
 
-    hull = trimesh.PointCloud(clean_pts).convex_hull
-    hull.export(str(out_path))
+    try:
+        hull = trimesh.PointCloud(clean_pts).convex_hull
+    except Exception:
+        # Fallback for flat/coplanar props where Qhull fails
+        bmin = clean_pts.min(axis=0)
+        bmax = clean_pts.max(axis=0)
+        extents = np.maximum(bmax - bmin, 1e-3)
+        center = (bmin + bmax) / 2.0
+        transform = np.eye(4)
+        transform[:3, 3] = center
+        hull = trimesh.creation.box(extents=extents, transform=transform)
 
-    bounds = hull.bounds  # [[min_x, min_y, min_z], [max_x, max_y, max_z]]
+    hull.export(str(out_path))
+    bounds = hull.bounds
     return {
         "min_bound": bounds[0].tolist(),
         "max_bound": bounds[1].tolist(),
@@ -69,32 +100,78 @@ def build_convex_collider(points: np.ndarray, out_path: Path) -> dict:
 
 
 @torch.no_grad()
-def query_affinity_features(pipeline, means_tensor: torch.Tensor, scale: float, batch_size: int = 65536):
-    """Query GARField's scale-conditioned grouping field at all Gaussian centers."""
-    grouping_field = pipeline.garfield_pipeline.model.grouping_field
-    device = means_tensor.device
-    feats = []
+def query_affinity_features(pipeline, means_tensor: torch.Tensor, scale: float, batch_size: int = 65536) -> np.ndarray:
+    """Query GARField's scale-conditioned affinity features using the model's native API."""
+    gp = pipeline.garfield_pipeline
+    if isinstance(gp, (list, tuple)):
+        gp = gp[0]
+    grouping_model = gp.model
 
+    feats = []
     for i in range(0, means_tensor.shape[0], batch_size):
         pts = means_tensor[i : i + batch_size]
-        scale_tensor = torch.full((pts.shape[0], 1), scale, device=device)
-        # Normalize positions to the field's spatial distortion if applicable
-        hash_enc = grouping_field.get_hash(pts)
-        f = grouping_field.get_mlp(hash_enc, scale_tensor)
-        f = torch.nn.functional.normalize(f, dim=-1)
+        f = grouping_model.get_grouping_at_points(pts, scale)
         feats.append(f.cpu().numpy())
 
     return np.concatenate(feats, axis=0)
+
+
+def cluster_with_downsampling(
+    positions: np.ndarray,
+    features: np.ndarray,
+    scale: float,
+    min_cluster_size: int,
+    max_cluster_points: int = 60000,
+) -> np.ndarray:
+    """Voxel-downsample before HDBSCAN (matching GARField), then propagate labels via nearest neighbor."""
+    pc_o3d = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(positions))
+    min_bound = np.clip(pc_o3d.get_min_bound(), -1.0, 1.0)
+    max_bound = np.clip(pc_o3d.get_max_bound(), -1.0, 1.0)
+    downsample_size = max(0.01 * scale, 1e-4)
+
+    pc_ds, _, ids = pc_o3d.voxel_down_sample_and_trace(downsample_size, min_bound, max_bound)
+    id_vec = np.array([pt_ids[0] for pt_ids in ids], dtype=np.int64)
+
+    # Cap point count so CPU sklearn HDBSCAN stays fast and within RAM
+    if not USING_CUML and len(id_vec) > max_cluster_points:
+        rng = np.random.default_rng(42)
+        keep = rng.choice(len(id_vec), size=max_cluster_points, replace=False)
+        id_vec = id_vec[keep]
+
+    ds_positions = positions[id_vec]
+    ds_features = features[id_vec]
+
+    # Scale min_cluster_size down proportionally to the downsample ratio
+    ds_ratio = len(id_vec) / max(len(positions), 1)
+    ds_min_cluster = max(15, int(min_cluster_size * ds_ratio))
+
+    print(
+        f"Running HDBSCAN ({'GPU cuml' if USING_CUML else 'CPU sklearn'}) on "
+        f"{len(id_vec)}/{len(positions)} downsampled Gaussians (min_cluster_size={ds_min_cluster})..."
+    )
+    clusterer = HDBSCAN(
+        min_cluster_size=ds_min_cluster,
+        min_samples=min(30, ds_min_cluster),
+        cluster_selection_epsilon=0.1,
+        metric="euclidean",
+    )
+    ds_labels = clusterer.fit_predict(ds_features)
+
+    # Propagate cluster labels from downsampled Gaussians to all visible Gaussians
+    tree = cKDTree(ds_positions)
+    _, nn_idx = tree.query(positions, workers=-1)
+    return ds_labels[nn_idx]
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True, help="Path to garfield-gauss config.yml")
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--scale", type=float, default=0.35, help="GARField grouping scale (meters)")
+    parser.add_argument("--scale", type=float, default=0.35, help="GARField grouping scale (scene units)")
     parser.add_argument("--min-cluster-size", type=int, default=400, help="Min Gaussians per valid cluster")
-    parser.add_argument("--max-prop-extent", type=float, default=1.5, help="Max bounding-box side (m) for movable props")
-    parser.add_argument("--min-prop-extent", type=float, default=0.08, help="Min bounding-box side (m) to filter noise")
+    parser.add_argument("--max-prop-extent", type=float, default=1.5, help="Max bounding-box side for movable props")
+    parser.add_argument("--min-prop-extent", type=float, default=0.08, help="Min bounding-box side to filter noise")
+    parser.add_argument("--max-cluster-points", type=int, default=60000, help="Cap for CPU HDBSCAN downsampling")
     args = parser.parse_args()
 
     props_dir = args.output_dir / "props"
@@ -106,7 +183,6 @@ def main():
     _, pipeline, _, _ = eval_setup(args.config, test_mode="inference")
     model = pipeline.model
 
-    # Extract raw Gaussian parameters
     means_t = model.means.detach()
     means = means_t.cpu().numpy()
     scales = model.scales.detach().cpu().numpy()
@@ -115,24 +191,20 @@ def main():
     f_dc = model.features_dc.detach().cpu().numpy()
     f_rest = model.features_rest.detach().cpu().numpy() if hasattr(model, "features_rest") else None
 
-    # Filter out nearly transparent ghost Gaussians
     vis_mask = (1.0 / (1.0 + np.exp(-opacities.squeeze()))) > 0.05
     print(f"Total Gaussians: {len(means)} | Visible (>0.05 opacity): {vis_mask.sum()}")
 
-    # Query GARField affinity features
     print(f"Querying GARField affinity field at scale={args.scale}...")
     features = query_affinity_features(pipeline, means_t[vis_mask], args.scale)
 
-    # Cluster with HDBSCAN
-    print(f"Running HDBSCAN ({'GPU cuml' if USING_CUML else 'CPU sklearn'})...")
-    clusterer = HDBSCAN(
+    vis_labels = cluster_with_downsampling(
+        means[vis_mask],
+        features,
+        scale=args.scale,
         min_cluster_size=args.min_cluster_size,
-        cluster_selection_epsilon=0.05,
-        metric="euclidean",
+        max_cluster_points=args.max_cluster_points,
     )
-    vis_labels = clusterer.fit_predict(features)
 
-    # Map labels back to full Gaussian array (-1 = noise / static shell)
     full_labels = np.full(len(means), -1, dtype=np.int32)
     full_labels[vis_mask] = vis_labels
 
@@ -147,11 +219,14 @@ def main():
             continue
 
         c_mask = full_labels == cid
+        if int(c_mask.sum()) < args.min_cluster_size:
+            static_mask |= c_mask
+            continue
+
         c_pts = means[c_mask]
         extents = c_pts.max(axis=0) - c_pts.min(axis=0)
         max_side = float(extents.max())
 
-        # Heuristic: very large clusters are walls/floors/tables -> merge into static shell
         if max_side > args.max_prop_extent or max_side < args.min_prop_extent:
             static_mask |= c_mask
             continue
@@ -175,9 +250,8 @@ def main():
             "collider": str(collider_path.relative_to(args.output_dir)),
             **bbox_info,
         })
-        print(f"  Exported {prop_name}: {c_mask.sum()} gaussians, max_extent={max_side:.2f}m")
+        print(f"  Exported {prop_name}: {c_mask.sum()} gaussians, max_extent={max_side:.2f}")
 
-    # Export remaining architecture as static_room.ply
     static_ply = args.output_dir / "static_room.ply"
     save_gaussian_ply(
         static_ply,
