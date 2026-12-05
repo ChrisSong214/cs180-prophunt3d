@@ -40,18 +40,18 @@ cd /mnt/scratch/user/chrsong/cs180-prophunt3d
 python -c "import torch, tinycudann, gsplat; print('Verified:', torch.cuda.get_device_name(0), '| Torch:', torch.__version__, '| Cap:', torch.cuda.get_device_capability())"
 
 # 0. Preprocess video with COLMAP (skips if transforms.json already exists)
-if [ ! -f "data/gateway/transforms.json" ]; then
-  if [ -d "data/gateway/images" ] && [ "$(ls -A data/gateway/images)" ]; then
+if [ ! -f "data/gateway_salvage/transforms.json" ]; then
+  if [ -d "data/gateway_salvage/images" ] && [ "$(ls -A data/gateway_salvage/images)" ]; then
     echo "[0/4] Running COLMAP (sequential matching) on existing frames..."
     ns-process-data images \
-      --data data/gateway/images \
+      --data data/gateway_salvage_salvage/images \
       --output-dir data/gateway \
       --skip-image-processing \
       --matching-method sequential
   else
     echo "[0/4] Extracting frames & running COLMAP (sequential matching) on data/gateway.MOV..."
     ns-process-data video \
-      --data data/gateway.MOV \
+      --data data/gateway_salvage.MOV \
       --output-dir data/gateway \
       --num-frames-target 300 \
       --matching-method sequential
@@ -61,7 +61,7 @@ fi
 # Guard: verify COLMAP registered enough frames before training
 python -c "
 import json, sys
-with open('data/gateway/transforms.json') as f:
+with open('data/gateway_salvage/transforms.json') as f:
     n = len(json.load(f).get('frames', []))
 print(f'[0/4] Verified transforms.json: {n} registered frames')
 if n < 50:
@@ -72,7 +72,7 @@ if n < 50:
 # Guard: verify COLMAP registered enough frames before training
 python -c "
 import json, sys
-with open('data/gateway/transforms.json') as f:
+with open('data/gateway_salvage/transforms.json') as f:
     n = len(json.load(f).get('frames', []))
 print(f'[0/4] Verified transforms.json: {n} registered frames')
 if n < 50:
@@ -83,7 +83,7 @@ if n < 50:
 # 1. Stage A: Train base GARField
 echo "[1/4] Training Stage A (GARField)..."
 ns-train garfield \
-  --data data/gateway \
+  --data data/gateway_salvage \
   --experiment-name gateway \
   --vis tensorboard \
   --viewer.quit-on-train-completion True
@@ -94,7 +94,7 @@ echo "Found Stage A config: ${GARFIELD_CONFIG}"
 # 2. Stage B: Lift to garfield-gauss
 echo "[2/4] Training Stage B (garfield-gauss)..."
 ns-train garfield-gauss \
-  --data data/gateway \
+  --data data/gateway_salvage \
   --experiment-name gateway \
   --pipeline.garfield-ckpt "${GARFIELD_CONFIG}" \
   --vis tensorboard \
