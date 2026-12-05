@@ -111,11 +111,7 @@ def query_affinity_features(pipeline, means_tensor: torch.Tensor, scale: float, 
     for i in range(0, means_tensor.shape[0], batch_size):
         pts = means_tensor[i : i + batch_size]
         f = grouping_model.get_grouping_at_points(pts, scale)
-<<<<<<< Updated upstream
-        feats.append(f.cpu().numpy())
-=======
         feats.append(f.float().cpu().numpy())
->>>>>>> Stashed changes
 
     return np.concatenate(feats, axis=0)
 
@@ -127,17 +123,6 @@ def cluster_with_downsampling(
     min_cluster_size: int,
     max_cluster_points: int = 60000,
 ) -> np.ndarray:
-<<<<<<< Updated upstream
-    """Voxel-downsample before HDBSCAN (matching GARField), then propagate labels via nearest neighbor."""
-    pc_o3d = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(positions))
-    min_bound = np.clip(pc_o3d.get_min_bound(), -1.0, 1.0)
-    max_bound = np.clip(pc_o3d.get_max_bound(), -1.0, 1.0)
-    downsample_size = max(0.01 * scale, 1e-4)
-
-    pc_ds, _, ids = pc_o3d.voxel_down_sample_and_trace(downsample_size, min_bound, max_bound)
-    id_vec = np.array([pt_ids[0] for pt_ids in ids], dtype=np.int64)
-
-=======
     """Voxel-downsample before HDBSCAN, then propagate labels via nearest neighbor."""
     pc_o3d = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(positions))
     min_bound = np.percentile(positions, 1, axis=0)
@@ -150,7 +135,6 @@ def cluster_with_downsampling(
     if len(id_vec) == 0:
         id_vec = np.arange(len(positions), dtype=np.int64)
 
->>>>>>> Stashed changes
     # Cap point count so CPU sklearn HDBSCAN stays fast and within RAM
     if not USING_CUML and len(id_vec) > max_cluster_points:
         rng = np.random.default_rng(42)
@@ -211,11 +195,7 @@ def main():
     f_dc = model.features_dc.detach().cpu().numpy()
     f_rest = model.features_rest.detach().cpu().numpy() if hasattr(model, "features_rest") else None
 
-<<<<<<< Updated upstream
-    vis_mask = (1.0 / (1.0 + np.exp(-opacities.squeeze()))) > 0.05
-=======
     vis_mask = (torch.sigmoid(opacities_t).squeeze(-1) > 0.05).cpu().numpy()
->>>>>>> Stashed changes
     print(f"Total Gaussians: {len(means)} | Visible (>0.05 opacity): {vis_mask.sum()}")
 
     print(f"Querying GARField affinity field at scale={args.scale}...")
