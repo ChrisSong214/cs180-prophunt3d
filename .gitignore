@@ -7,7 +7,7 @@ data/
 
 # Training outputs, checkpoints, logs & exports
 outputs/
-exports/
+exports/*
 logs/
 *.ckpt
 *.pth
@@ -39,3 +39,11 @@ venv/
 .DS_Store
 .vscode/
 .idea/
+!exports/gateway/
+exports/gateway/static_room.ply
+!exports/gateway/props/
+!exports/gateway/props/*.ply
+!exports/gateway/colliders/
+!exports/gateway/colliders/*.glb
+!exports/gateway/room_mesh/
+!exports/gateway/room_mesh/*

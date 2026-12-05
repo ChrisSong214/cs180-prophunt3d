@@ -7,15 +7,10 @@ import open3d as o3d
 import torch
 import trimesh
 from plyfile import PlyData, PlyElement
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
+from sklearn.cluster import AgglomerativeClustering
 from nerfstudio.utils.eval_utils import eval_setup
-
-try:
-    from cuml.cluster.hdbscan import HDBSCAN
-    USING_CUML = True
-except ImportError:
-    from sklearn.cluster import HDBSCAN
-    USING_CUML = False
 
 
 def save_gaussian_ply(path: Path, means, scales, quats, opacities, f_dc, f_rest):
@@ -23,11 +18,9 @@ def save_gaussian_ply(path: Path, means, scales, quats, opacities, f_dc, f_rest)
     n = means.shape[0]
     normals = np.zeros((n, 3), dtype=np.float32)
 
-    # Normalize quaternions to unit length
     quat_norms = np.linalg.norm(quats, axis=1, keepdims=True)
     quats = quats / np.clip(quat_norms, 1e-8, None)
 
-    # Standard 3DGS .ply expects f_dc as (N, 3) and f_rest as channel-contiguous (N, 3, K)
     f_dc_flat = f_dc.reshape(n, -1).astype(np.float32)
     if f_rest is not None and f_rest.size > 0:
         if f_rest.ndim == 3 and f_rest.shape[2] == 3:
@@ -80,7 +73,6 @@ def build_convex_collider(points: np.ndarray, out_path: Path) -> dict:
     try:
         hull = trimesh.PointCloud(clean_pts).convex_hull
     except Exception:
-        # Fallback for flat/coplanar props where Qhull fails
         bmin = clean_pts.min(axis=0)
         bmax = clean_pts.max(axis=0)
         extents = np.maximum(bmax - bmin, 1e-3)
@@ -120,61 +112,92 @@ def cluster_with_downsampling(
     positions: np.ndarray,
     features: np.ndarray,
     scale: float,
-    min_cluster_size: int,
-    max_cluster_points: int = 60000,
+    max_cluster_points: int = 25000,
+    cosine_thresh: float = 0.25,
 ) -> np.ndarray:
-    """Voxel-downsample before HDBSCAN, then propagate labels via nearest neighbor."""
-    pc_o3d = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(positions))
-    min_bound = np.percentile(positions, 1, axis=0)
-    max_bound = np.percentile(positions, 99, axis=0)
-    downsample_size = max(0.01 * scale, 1e-4)
+    """Voxel-downsample, cluster on 256-D cosine distance, split disconnected spatial blobs, and propagate."""
+    finite_mask = np.isfinite(features).all(axis=1) & np.isfinite(positions).all(axis=1)
+    n_finite = int(finite_mask.sum())
+    if n_finite == 0:
+        raise RuntimeError(
+            f"Only 0/{len(features)} Gaussians have finite GARField affinity features at scale={scale}."
+        )
+
+    valid_positions = positions[finite_mask]
+    valid_features = features[finite_mask]
+
+    pc_o3d = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(valid_positions))
+    min_bound = np.percentile(valid_positions, 1, axis=0)
+    max_bound = np.percentile(valid_positions, 99, axis=0)
+    downsample_size = 0.01
 
     _, _, ids = pc_o3d.voxel_down_sample_and_trace(downsample_size, min_bound, max_bound)
-    id_vec = np.array([pt_ids[0] for pt_ids in ids], dtype=np.int64)
-
+    id_vec = np.array([row[0] for row in ids if len(row) > 0], dtype=np.int64)
     if len(id_vec) == 0:
-        id_vec = np.arange(len(positions), dtype=np.int64)
+        id_vec = np.arange(len(valid_positions), dtype=np.int64)
 
-    # Cap point count so CPU sklearn HDBSCAN stays fast and within RAM
-    if not USING_CUML and len(id_vec) > max_cluster_points:
+    if len(id_vec) > max_cluster_points:
         rng = np.random.default_rng(42)
         keep = rng.choice(len(id_vec), size=max_cluster_points, replace=False)
         id_vec = id_vec[keep]
 
-    ds_positions = positions[id_vec]
-    ds_features = features[id_vec]
-
-    # Scale min_cluster_size down proportionally to the downsample ratio
-    ds_ratio = len(id_vec) / max(len(positions), 1)
-    ds_min_cluster = max(15, int(min_cluster_size * ds_ratio))
+    ds_positions = valid_positions[id_vec]
+    ds_features = valid_features[id_vec]
+    norms = np.linalg.norm(ds_features, axis=1, keepdims=True)
+    ds_features = ds_features / np.maximum(norms, 1e-8)
 
     print(
-        f"Running HDBSCAN ({'GPU cuml' if USING_CUML else 'CPU sklearn'}) on "
-        f"{len(id_vec)}/{len(positions)} downsampled Gaussians (min_cluster_size={ds_min_cluster})..."
+        f"Running Cosine AgglomerativeClustering on {len(id_vec)}/{len(valid_positions)} "
+        f"downsampled Gaussians (cosine_thresh={cosine_thresh})..."
     )
-    clusterer = HDBSCAN(
-        min_cluster_size=ds_min_cluster,
-        min_samples=min(30, ds_min_cluster),
-        cluster_selection_epsilon=0.1,
-        metric="euclidean",
+    clustering = AgglomerativeClustering(
+        n_clusters=None,
+        metric="cosine",
+        linkage="average",
+        distance_threshold=cosine_thresh,
     )
-    ds_labels = clusterer.fit_predict(ds_features)
+    raw_labels = clustering.fit_predict(ds_features)
 
-    # Propagate cluster labels from downsampled Gaussians to all visible Gaussians
+    spatial_radius = max(0.035, 0.6 * scale)
+    ds_labels = np.full(len(id_vec), -1, dtype=np.int32)
+    next_id = 0
+    for cid in np.unique(raw_labels):
+        c_idx = np.where(raw_labels == cid)[0]
+        if len(c_idx) < 5:
+            continue
+        sub_tree = cKDTree(ds_positions[c_idx])
+        adj = sub_tree.sparse_distance_matrix(sub_tree, max_distance=spatial_radius, output_type="coo_matrix")
+        n_comp, comp_labels = connected_components(adj, directed=False)
+        for comp_id in range(n_comp):
+            members = c_idx[comp_labels == comp_id]
+            if len(members) >= 5:
+                ds_labels[members] = next_id
+                next_id += 1
+
     tree = cKDTree(ds_positions)
-    _, nn_idx = tree.query(positions, workers=-1)
-    return ds_labels[nn_idx]
+    dists, nn_idx = tree.query(valid_positions, k=1, workers=-1)
+    propagated = ds_labels[nn_idx]
+    propagated[dists > spatial_radius * 1.5] = -1
+
+    full_labels = np.full(len(positions), -1, dtype=np.int32)
+    full_labels[finite_mask] = propagated
+
+    unique_c = [c for c in np.unique(full_labels) if c >= 0]
+    noise_pct = 100.0 * float((full_labels < 0).mean())
+    print(f"  Found {len(unique_c)} candidate clusters (unassigned={noise_pct:.1f}%)")
+    return full_labels
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True, help="Path to garfield-gauss config.yml")
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--scale", type=float, default=0.35, help="GARField grouping scale (scene units)")
-    parser.add_argument("--min-cluster-size", type=int, default=400, help="Min Gaussians per valid cluster")
-    parser.add_argument("--max-prop-extent", type=float, default=1.5, help="Max bounding-box side for movable props")
-    parser.add_argument("--min-prop-extent", type=float, default=0.08, help="Min bounding-box side to filter noise")
-    parser.add_argument("--max-cluster-points", type=int, default=60000, help="Cap for CPU HDBSCAN downsampling")
+    parser.add_argument("--scale", type=float, default=0.15, help="GARField grouping scale (scene units)")
+    parser.add_argument("--cosine-thresh", type=float, default=0.25, help="Cosine distance threshold for clustering")
+    parser.add_argument("--min-cluster-size", type=int, default=300, help="Min Gaussians per valid cluster")
+    parser.add_argument("--max-prop-extent", type=float, default=0.45, help="Max bounding-box side for movable props")
+    parser.add_argument("--min-prop-extent", type=float, default=0.04, help="Min bounding-box side to filter noise")
+    parser.add_argument("--max-cluster-points", type=int, default=25000, help="Cap for downsampled clustering")
     args = parser.parse_args()
 
     props_dir = args.output_dir / "props"
@@ -206,18 +229,15 @@ def main():
         means[vis_mask],
         features,
         scale=args.scale,
-        min_cluster_size=args.min_cluster_size,
         max_cluster_points=args.max_cluster_points,
+        cosine_thresh=args.cosine_thresh,
     )
 
     full_labels = np.full(len(means), -1, dtype=np.int32)
     full_labels[vis_mask] = vis_labels
 
-    # Only include visible unclustered Gaussians in the static room shell
-    static_mask = np.zeros(len(means), dtype=bool)
-    static_mask[(full_labels == -1) & vis_mask] = True
-
     manifest = {"scale": args.scale, "props": []}
+    exported_prop_mask = np.zeros(len(means), dtype=bool)
     prop_idx = 0
 
     for cid in sorted(set(vis_labels)):
@@ -225,20 +245,19 @@ def main():
             continue
 
         c_mask = full_labels == cid
-        if int(c_mask.sum()) < args.min_cluster_size:
-            static_mask |= c_mask
+        n_pts = int(c_mask.sum())
+        if n_pts < args.min_cluster_size or n_pts > 30000:
             continue
 
         c_pts = means[c_mask]
-        # Use 2nd-98th percentile extents so stray floaters don't falsely reject valid props
         extents = np.percentile(c_pts, 98, axis=0) - np.percentile(c_pts, 2, axis=0)
         max_side = float(extents.max())
 
         if max_side > args.max_prop_extent or max_side < args.min_prop_extent:
-            static_mask |= c_mask
             continue
 
         prop_idx += 1
+        exported_prop_mask |= c_mask
         prop_name = f"prop_{prop_idx:02d}"
         ply_path = props_dir / f"{prop_name}.ply"
         collider_path = colliders_dir / f"{prop_name}_collider.glb"
@@ -252,13 +271,15 @@ def main():
         bbox_info = build_convex_collider(c_pts, collider_path)
         manifest["props"].append({
             "id": prop_name,
-            "num_gaussians": int(c_mask.sum()),
+            "num_gaussians": n_pts,
             "ply": str(ply_path.relative_to(args.output_dir)),
             "collider": str(collider_path.relative_to(args.output_dir)),
             **bbox_info,
         })
-        print(f"  Exported {prop_name}: {c_mask.sum()} gaussians, max_extent={max_side:.2f}")
+        print(f"  Exported {prop_name}: {n_pts} gaussians, max_extent={max_side:.2f}")
 
+    # Conserve 100% of remaining visible Gaussians in static_room.ply
+    static_mask = vis_mask & (~exported_prop_mask)
     static_ply = args.output_dir / "static_room.ply"
     save_gaussian_ply(
         static_ply,
